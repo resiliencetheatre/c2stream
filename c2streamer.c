@@ -1,13 +1,12 @@
 // c2streamer.c
 // Capture 8kHz mono S16_LE from ALSA, encode with Codec2, send via UDP.
+// Adds a small packet header with sequence numbers for receiver jitter buffering.
 //
 // Build: gcc -O2 -Wall c2streamer.c -o c2streamer -lasound -lcodec2
 //
-// Example (PulseAudio via ALSA plugin):
-//   ./c2streamer -a 192.168.1.50 -p 5000 -D default -m 3200
-//
-// If you have ALSA "pulse" PCM:
-//   ./c2streamer -a 192.168.1.50 -p 5000 -D pulse -m 3200
+// Example:
+//   ./c2streamer -a 192.168.1.50 -p 5000 -D default -m 3200 -f 2
+//   ./c2streamer -a 192.168.1.50 -p 5000 -D pulse   -m 3200 -f 2
 
 #include <alsa/asoundlib.h>
 #include <arpa/inet.h>
@@ -31,7 +30,6 @@ static void die_alsa(const char* what, int err) {
   fprintf(stderr, "%s: %s\n", what, snd_strerror(err));
   exit(1);
 }
-
 static void die_errno(const char* what) {
   fprintf(stderr, "%s: %s\n", what, strerror(errno));
   exit(1);
@@ -45,19 +43,38 @@ static int parse_mode(int bps) {
     case 1400: return CODEC2_MODE_1400;
     case 1300: return CODEC2_MODE_1300;
     case 1200: return CODEC2_MODE_1200;
+#if defined(CODEC2_MODE_700)
+    case 700:  return CODEC2_MODE_700;
+#elif defined(CODEC2_MODE_700C)
     case 700:  return CODEC2_MODE_700C;
+#endif
     default:
       fprintf(stderr, "Unsupported mode %d. Try 3200,2400,1600,1400,1300,1200,700.\n", bps);
       exit(1);
   }
 }
 
+// Simple network header (big-endian fields).
+// Payload follows immediately: frames_per_packet * bytes_per_frame bytes.
+#pragma pack(push, 1)
+typedef struct {
+  uint32_t magic;          // 'C2JB'
+  uint32_t seq;            // packet sequence number
+  uint16_t mode_bps;       // e.g. 3200
+  uint8_t  frames_per_pkt; // how many codec2 frames in payload
+  uint8_t  bytes_per_fr;   // encoded bytes per codec2 frame
+} c2jb_hdr_t;
+#pragma pack(pop)
+
+static uint32_t be32(uint32_t x) { return htonl(x); }
+static uint16_t be16(uint16_t x) { return htons(x); }
+
 int main(int argc, char** argv) {
   const char* dev = "default";
   const char* dst_ip = "127.0.0.1";
   int dst_port = 5000;
   int mode_bps = 3200;
-  int frames_per_packet = 4;
+  int frames_per_packet = 2;
 
   int opt;
   while ((opt = getopt(argc, argv, "D:a:p:m:f:h")) != -1) {
@@ -71,7 +88,7 @@ int main(int argc, char** argv) {
       default:
         fprintf(stderr,
           "Usage: %s [-D alsa_dev] [-a ip] [-p port] [-m codec2_bps] [-f frames_per_packet]\n"
-          "Defaults: -D default -a 127.0.0.1 -p 5000 -m 3200 -f 4\n",
+          "Defaults: -D default -a 127.0.0.1 -p 5000 -m 3200 -f 2\n",
           argv[0]);
         return 1;
     }
@@ -85,37 +102,35 @@ int main(int argc, char** argv) {
   signal(SIGINT, on_sigint);
   signal(SIGTERM, on_sigint);
 
-  // Codec2 setup
+  // Codec2
   struct CODEC2* c2 = codec2_create(parse_mode(mode_bps));
   if (!c2) {
     fprintf(stderr, "codec2_create failed\n");
     return 1;
   }
-  const int spf = codec2_samples_per_frame(c2);         // samples per frame (8kHz)
-  const int bpf = codec2_bits_per_frame(c2);            // bits per encoded frame
+  const int spf = codec2_samples_per_frame(c2);
+  const int bpf = codec2_bits_per_frame(c2);
   const int bytes_per_frame = (bpf + 7) / 8;
 
-  fprintf(stderr, "Codec2 mode %d bps: spf=%d, bits/frame=%d, bytes/frame=%d, frames/packet=%d\n",
+  fprintf(stderr, "Codec2 %d bps: spf=%d, bits/frame=%d, bytes/frame=%d, frames/packet=%d\n",
           mode_bps, spf, bpf, bytes_per_frame, frames_per_packet);
 
-  // ALSA capture setup
+  // ALSA capture (8k/mono/S16_LE)
   snd_pcm_t* cap = NULL;
   int err = snd_pcm_open(&cap, dev, SND_PCM_STREAM_CAPTURE, 0);
   if (err < 0) die_alsa("snd_pcm_open(capture)", err);
 
-  // Simple setup: 8kHz, mono, S16_LE, with reasonable latency.
   err = snd_pcm_set_params(
       cap,
       SND_PCM_FORMAT_S16_LE,
       SND_PCM_ACCESS_RW_INTERLEAVED,
-      1,         // channels
-      8000,      // rate
-      1,         // soft_resample
-      20000      // latency in us
-  );
+      1,
+      8000,
+      1,
+      20000);
   if (err < 0) die_alsa("snd_pcm_set_params(capture)", err);
 
-  // UDP socket setup
+  // UDP socket
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) die_errno("socket");
 
@@ -129,17 +144,18 @@ int main(int argc, char** argv) {
   }
 
   // Buffers
-  const int16_t* in_pcm = NULL;
-  int16_t* pcm_buf = (int16_t*)calloc((size_t)spf * (size_t)frames_per_packet, sizeof(int16_t));
-  uint8_t* pkt = (uint8_t*)calloc((size_t)bytes_per_frame * (size_t)frames_per_packet, 1);
-  if (!pcm_buf || !pkt) {
+  const int total_samples = spf * frames_per_packet;
+  int16_t* pcm_buf = (int16_t*)calloc((size_t)total_samples, sizeof(int16_t));
+  const size_t payload_bytes = (size_t)bytes_per_frame * (size_t)frames_per_packet;
+  const size_t packet_bytes = sizeof(c2jb_hdr_t) + payload_bytes;
+  uint8_t* packet = (uint8_t*)calloc(packet_bytes, 1);
+  if (!pcm_buf || !packet) {
     fprintf(stderr, "Out of memory\n");
     return 1;
   }
 
+  uint32_t seq = 0;
   while (!g_stop) {
-    // Read frames_per_packet codec frames worth of PCM
-    const int total_samples = spf * frames_per_packet;
     int got = snd_pcm_readi(cap, pcm_buf, total_samples);
     if (got == -EPIPE) {
       snd_pcm_prepare(cap);
@@ -149,21 +165,30 @@ int main(int argc, char** argv) {
       snd_pcm_prepare(cap);
       continue;
     } else if (got != total_samples) {
-      // Partial read: pad remaining with zeros for simplicity
       memset(pcm_buf + got, 0, (size_t)(total_samples - got) * sizeof(int16_t));
     }
 
-    // Encode each frame
+    // Fill header
+    c2jb_hdr_t hdr;
+    hdr.magic = be32(0x43324A42u); // 'C2JB'
+    hdr.seq   = be32(seq++);
+    hdr.mode_bps = be16((uint16_t)mode_bps);
+    hdr.frames_per_pkt = (uint8_t)frames_per_packet;
+    hdr.bytes_per_fr   = (uint8_t)bytes_per_frame;
+
+    memcpy(packet, &hdr, sizeof(hdr));
+
+    // Encode frames
+    uint8_t* payload = packet + sizeof(hdr);
     for (int i = 0; i < frames_per_packet; i++) {
-      in_pcm = pcm_buf + i * spf;
-      codec2_encode(c2, pkt + i * bytes_per_frame, (short*)in_pcm);
+      codec2_encode(c2, payload + (size_t)i * (size_t)bytes_per_frame,
+                    (short*)(pcm_buf + i * spf));
     }
 
-    ssize_t sent = sendto(fd, pkt, (size_t)bytes_per_frame * (size_t)frames_per_packet, 0,
+    ssize_t sent = sendto(fd, packet, packet_bytes, 0,
                           (struct sockaddr*)&dst, sizeof(dst));
     if (sent < 0) {
       fprintf(stderr, "sendto: %s\n", strerror(errno));
-      // continue trying
     }
   }
 
@@ -172,6 +197,6 @@ int main(int argc, char** argv) {
   snd_pcm_close(cap);
   codec2_destroy(c2);
   free(pcm_buf);
-  free(pkt);
+  free(packet);
   return 0;
 }
