@@ -1,0 +1,10 @@
+[Unit]
+Description=audiostreamer (codec2)
+After=network.target udpproxy-out.service
+
+[Service]
+WorkingDirectory=/tmp
+ExecStartPre=aplay /opt/keyer/ptt_double_beep.wav
+ExecStart=/usr/local/bin/c2streamer -D default -a 127.0.0.1 -p 5002 -f 2 -m 3200
+
+

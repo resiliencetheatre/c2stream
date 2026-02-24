@@ -1,0 +1,11 @@
+[Unit]
+Description=audiostreamer (opus)
+After=network.target udpproxy-out.service
+
+[Service]
+WorkingDirectory=/tmp
+ExecStart=/usr/local/bin/audiostreamer -a 127.0.0.1 -p 5002
+
+[Install]
+WantedBy=multi-user.target
+

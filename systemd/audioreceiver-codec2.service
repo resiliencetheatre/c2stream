@@ -1,0 +1,11 @@
+[Unit]
+Description=audioreceiver (codec2)
+After=network.target udpproxy-in.service
+
+[Service]
+WorkingDirectory=/tmp
+ExecStart=/usr/local/bin/c2receiver -p 5001 -j 100 -t 1000 -v --adapt-min-ms 500 --alsa-lat-us 100000
+
+[Install]
+WantedBy=default.target
+
